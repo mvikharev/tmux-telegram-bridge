@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""
+Telegram <-> tmux bridge.
+
+Monitors a tmux session and forwards new output to Telegram.
+Forwards Telegram messages back to tmux as keystrokes.
+
+Usage:
+  ./run.sh
+  # or:
+  export TELEGRAM_BOT_TOKEN="your-bot-token-from-botfather"
+  python3 bot.py
+
+Environment variables:
+  TELEGRAM_BOT_TOKEN (required) - get one from @BotFather on Telegram
+  TMUX_SESSION  - tmux session to connect to (default: "13")
+  POLL_INTERVAL - seconds between screen checks (default: 2)
+"""
+
+import asyncio
+import logging
+import os
+import re
+import subprocess
+
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+TMUX_SESSION = os.environ.get("TMUX_SESSION", "13")
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "2"))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# Will be set on first /start
+authorized_chat_id: int | None = None
+
+
+# ── tmux helpers ──────────────────────────────────────────────
+
+ANSI_RE = re.compile(
+    r"\x1b\[[0-9;]*[a-zA-Z]"
+    r"|\x1b\].*?\x07"
+    r"|\x1b[()][AB012]"
+    r"|\x1b\[\?[0-9;]*[hl]"
+)
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def capture_pane() -> str | None:
+    """Return visible pane content as plain text."""
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-t", TMUX_SESSION, "-p"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode != 0:
+            return None
+        return strip_ansi(r.stdout)
+    except Exception as e:
+        logger.error("capture-pane: %s", e)
+        return None
+
+
+def send_keys(text: str):
+    subprocess.run(
+        ["tmux", "send-keys", "-t", TMUX_SESSION, "-l", "--", text],
+        timeout=5,
+        check=True,
+    )
+    subprocess.run(
+        ["tmux", "send-keys", "-t", TMUX_SESSION, "Enter"],
+        timeout=5,
+        check=True,
+    )
+
+
+def send_special(key: str):
+    subprocess.run(
+        ["tmux", "send-keys", "-t", TMUX_SESSION, key],
+        timeout=5,
+        check=True,
+    )
+
+
+# ── helpers ───────────────────────────────────────────────────
+
+def chunks(text: str, size: int = 4000):
+    return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+def compute_new_lines(old: str, new: str) -> str:
+    """Return lines in `new` that differ from `old`."""
+    old_l = old.rstrip().splitlines()
+    new_l = new.rstrip().splitlines()
+
+    # find first divergent line
+    start = 0
+    for i in range(min(len(old_l), len(new_l))):
+        if old_l[i] != new_l[i]:
+            start = i
+            break
+    else:
+        start = min(len(old_l), len(new_l))
+
+    return "\n".join(new_l[start:])
+
+
+# ── auth ──────────────────────────────────────────────────────
+
+def check_auth(chat_id: int) -> bool:
+    return authorized_chat_id is None or chat_id == authorized_chat_id
+
+
+# ── handlers ──────────────────────────────────────────────────
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global authorized_chat_id
+    cid = update.effective_chat.id
+
+    if authorized_chat_id is None:
+        authorized_chat_id = cid
+        logger.info("Authorized chat ID: %s", cid)
+
+    if not check_auth(cid):
+        await update.message.reply_text("Unauthorized.")
+        return
+
+    ok = capture_pane() is not None
+    await update.message.reply_text(
+        f"{'Connected' if ok else 'FAILED to connect'} to tmux session `{TMUX_SESSION}`\n"
+        f"Chat ID: `{cid}`\n\n"
+        "**Commands:**\n"
+        "/screen — current screen content\n"
+        "/c — send Ctrl-C\n"
+        "/enter — send Enter\n"
+        "/tab — send Tab\n"
+        "/esc — send Escape\n"
+        "/up /down — arrow keys\n"
+        "/y — send `y` + Enter  (approve)\n"
+        "/n — send `n` + Enter  (reject)\n"
+        "/pause — stop forwarding output\n"
+        "/resume — resume forwarding output\n\n"
+        "Any text message → typed into tmux + Enter",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    content = capture_pane()
+    if not content or not content.strip():
+        await update.message.reply_text("(empty screen)")
+        return
+    for c in chunks(content.strip()):
+        await update.message.reply_text(f"```\n{c}\n```", parse_mode="Markdown")
+
+
+async def cmd_special(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    cmd = update.message.text.lstrip("/").split()[0].lower()
+    key_map = {
+        "c": "C-c",
+        "enter": "Enter",
+        "tab": "Tab",
+        "esc": "Escape",
+        "up": "Up",
+        "down": "Down",
+    }
+    key = key_map.get(cmd)
+    if key:
+        try:
+            send_special(key)
+        except Exception:
+            await update.message.reply_text(f"Failed to send {key}")
+
+
+async def cmd_yn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    letter = update.message.text.lstrip("/")[0]  # 'y' or 'n'
+    try:
+        send_keys(letter)
+    except Exception:
+        await update.message.reply_text(f"Failed to send '{letter}'")
+
+
+paused = False
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global paused
+    if not check_auth(update.effective_chat.id):
+        return
+    paused = True
+    await update.message.reply_text("Output forwarding paused. /resume to continue.")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global paused
+    if not check_auth(update.effective_chat.id):
+        return
+    paused = False
+    await update.message.reply_text("Output forwarding resumed.")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    text = update.message.text
+    if not text:
+        return
+    try:
+        send_keys(text)
+        logger.info("→ tmux: %s", text[:80])
+    except Exception:
+        await update.message.reply_text("Failed to send to tmux")
+
+
+# ── background monitor ───────────────────────────────────────
+
+async def monitor_tmux(app: Application):
+    """Poll tmux pane; send changes to Telegram after debounce."""
+    global authorized_chat_id
+
+    last_stable = capture_pane() or ""
+    last_seen = last_stable
+    pending_base: str | None = None  # content before current burst of changes
+    stable_ticks = 0
+    MAX_PENDING_TICKS = 15  # force-send after this many ticks even if still changing
+
+    while True:
+        await asyncio.sleep(POLL_INTERVAL)
+
+        if authorized_chat_id is None or paused:
+            continue
+
+        current = capture_pane()
+        if current is None:
+            continue
+
+        if current == last_seen:
+            # no change since last poll
+            if pending_base is not None:
+                stable_ticks += 1
+                if stable_ticks >= 1:
+                    # content stabilized — send diff
+                    diff = compute_new_lines(pending_base, current)
+                    await _send_diff(app, diff)
+                    pending_base = None
+                    stable_ticks = 0
+                    last_stable = current
+        else:
+            # content changed
+            if pending_base is None:
+                pending_base = last_stable
+                stable_ticks = 0
+            else:
+                stable_ticks = 0
+                # force-send if changes keep coming for too long
+                pending_ticks = getattr(monitor_tmux, "_pending_ticks", 0) + 1
+                monitor_tmux._pending_ticks = pending_ticks
+                if pending_ticks >= MAX_PENDING_TICKS:
+                    diff = compute_new_lines(pending_base, current)
+                    await _send_diff(app, diff)
+                    pending_base = None
+                    last_stable = current
+                    monitor_tmux._pending_ticks = 0
+
+            last_seen = current
+
+
+async def _send_diff(app: Application, diff: str):
+    text = diff.strip()
+    if not text:
+        return
+    for c in chunks(text):
+        try:
+            await app.bot.send_message(chat_id=authorized_chat_id, text=c)
+        except Exception as e:
+            logger.error("Telegram send: %s", e)
+
+
+async def post_init(app: Application):
+    asyncio.create_task(monitor_tmux(app))
+
+
+# ── main ──────────────────────────────────────────────────────
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("Set TELEGRAM_BOT_TOKEN env var (get one from @BotFather on Telegram)")
+        raise SystemExit(1)
+
+    print(f"tmux-telegram bridge")
+    print(f"  session : {TMUX_SESSION}")
+    print(f"  poll    : {POLL_INTERVAL}s")
+    print(f"  Send /start to your bot in Telegram to connect.\n")
+
+    app = Application.builder().token(token).post_init(post_init).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("screen", cmd_screen))
+    app.add_handler(CommandHandler(["c", "enter", "tab", "esc", "up", "down"], cmd_special))
+    app.add_handler(CommandHandler(["y", "n"], cmd_yn))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
