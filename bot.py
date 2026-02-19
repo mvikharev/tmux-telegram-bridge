@@ -136,7 +136,7 @@ def clean_text(text: str) -> str:
     return "\n".join(result)
 
 
-def chunks(text: str, size: int = 4000):
+def chunks(text: str, size: int = 4080):
     return [text[i : i + size] for i in range(0, len(text), size)]
 
 
@@ -224,6 +224,7 @@ async def cmd_special(update: Update, context: ContextTypes.DEFAULT_TYPE):
     key = key_map.get(cmd)
     if key:
         try:
+            _reset_last_msg()
             send_special(key)
         except Exception:
             await update.message.reply_text(f"Failed to send {key}")
@@ -234,12 +235,24 @@ async def cmd_yn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     letter = update.message.text.lstrip("/")[0]  # 'y' or 'n'
     try:
+        _reset_last_msg()
         send_keys(letter)
     except Exception:
         await update.message.reply_text(f"Failed to send '{letter}'")
 
 
 paused = False
+
+# Track the last bot message so we can edit/extend it
+_last_msg_id: int | None = None
+_last_msg_text: str = ""
+
+
+def _reset_last_msg():
+    """Call when user sends input — next output starts a new message."""
+    global _last_msg_id, _last_msg_text
+    _last_msg_id = None
+    _last_msg_text = ""
 
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -265,6 +278,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
     try:
+        _reset_last_msg()
         send_keys(text)
         logger.info("→ tmux: %s", text[:80])
     except Exception:
@@ -324,13 +338,43 @@ async def monitor_tmux(app: Application):
             last_seen = current
 
 
+MSG_LIMIT = 4096
+
+
 async def _send_diff(app: Application, diff: str):
+    global _last_msg_id, _last_msg_text
+
     text = clean_text(diff).strip()
     if not text:
         return
+
+    if _last_msg_id is not None:
+        # Try to extend the existing message
+        combined = _last_msg_text + "\n" + text
+        if len(combined) + 8 <= MSG_LIMIT:  # 8 = len("```\n" + "\n```")
+            try:
+                await app.bot.edit_message_text(
+                    chat_id=authorized_chat_id,
+                    message_id=_last_msg_id,
+                    text=f"```\n{combined}\n```",
+                    parse_mode="Markdown",
+                )
+                _last_msg_text = combined
+                return
+            except Exception as e:
+                logger.warning("edit failed, sending new: %s", e)
+                _reset_last_msg()
+
+    # Send as new message(s)
     for c in chunks(text):
         try:
-            await app.bot.send_message(chat_id=authorized_chat_id, text=c)
+            msg = await app.bot.send_message(
+                chat_id=authorized_chat_id,
+                text=f"```\n{c}\n```",
+                parse_mode="Markdown",
+            )
+            _last_msg_id = msg.message_id
+            _last_msg_text = c
         except Exception as e:
             logger.error("Telegram send: %s", e)
 
