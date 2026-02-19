@@ -34,6 +34,7 @@ from telegram.ext import (
 
 TMUX_SESSION = os.environ.get("TMUX_SESSION", "13")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "2"))
+CHAT_ID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chat_id")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,8 +42,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Will be set on first /start
 authorized_chat_id: int | None = None
+
+
+def _load_chat_id() -> int | None:
+    try:
+        with open(CHAT_ID_FILE) as f:
+            return int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _save_chat_id(chat_id: int):
+    with open(CHAT_ID_FILE, "w") as f:
+        f.write(str(chat_id))
 
 
 # ── tmux helpers ──────────────────────────────────────────────
@@ -99,6 +112,30 @@ def send_special(key: str):
 
 # ── helpers ───────────────────────────────────────────────────
 
+def clean_text(text: str) -> str:
+    """Remove noise from terminal output before sending to Telegram."""
+    # Collapse runs of 2+ identical chars like -----, ═════, ─────, etc.
+    text = re.sub(r"(.)\1{2,}", r"\1", text)
+    # Remove duplicate consecutive lines
+    lines = text.splitlines()
+    deduped: list[str] = []
+    for line in lines:
+        if not deduped or line != deduped[-1]:
+            deduped.append(line)
+    # Collapse 3+ blank lines into one
+    result: list[str] = []
+    blank_count = 0
+    for line in deduped:
+        if line.strip() == "":
+            blank_count += 1
+            if blank_count <= 1:
+                result.append(line)
+        else:
+            blank_count = 0
+            result.append(line)
+    return "\n".join(result)
+
+
 def chunks(text: str, size: int = 4000):
     return [text[i : i + size] for i in range(0, len(text), size)]
 
@@ -134,6 +171,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if authorized_chat_id is None:
         authorized_chat_id = cid
+        _save_chat_id(cid)
         logger.info("Authorized chat ID: %s", cid)
 
     if not check_auth(cid):
@@ -167,7 +205,7 @@ async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not content or not content.strip():
         await update.message.reply_text("(empty screen)")
         return
-    for c in chunks(content.strip()):
+    for c in chunks(clean_text(content).strip()):
         await update.message.reply_text(f"```\n{c}\n```", parse_mode="Markdown")
 
 
@@ -287,7 +325,7 @@ async def monitor_tmux(app: Application):
 
 
 async def _send_diff(app: Application, diff: str):
-    text = diff.strip()
+    text = clean_text(diff).strip()
     if not text:
         return
     for c in chunks(text):
@@ -297,8 +335,21 @@ async def _send_diff(app: Application, diff: str):
             logger.error("Telegram send: %s", e)
 
 
+_monitor_task: asyncio.Task | None = None
+
+
 async def post_init(app: Application):
-    asyncio.create_task(monitor_tmux(app))
+    global _monitor_task
+    _monitor_task = asyncio.create_task(monitor_tmux(app))
+
+
+async def post_shutdown(app: Application):
+    if _monitor_task and not _monitor_task.done():
+        _monitor_task.cancel()
+        try:
+            await _monitor_task
+        except asyncio.CancelledError:
+            pass
 
 
 # ── main ──────────────────────────────────────────────────────
@@ -312,9 +363,15 @@ def main():
     print(f"tmux-telegram bridge")
     print(f"  session : {TMUX_SESSION}")
     print(f"  poll    : {POLL_INTERVAL}s")
-    print(f"  Send /start to your bot in Telegram to connect.\n")
 
-    app = Application.builder().token(token).post_init(post_init).build()
+    global authorized_chat_id
+    authorized_chat_id = _load_chat_id()
+    if authorized_chat_id:
+        print(f"  chat ID : {authorized_chat_id} (restored)")
+    else:
+        print(f"  Send /start to your bot in Telegram to connect.")
+
+    app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("screen", cmd_screen))
