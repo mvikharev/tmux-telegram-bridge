@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -222,7 +223,9 @@ async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not content or not content.strip():
         await update.message.reply_text("(empty screen)")
         return
-    for c in chunks(clean_text(content).strip()):
+    lines = clean_text(content).strip().splitlines()[-10:]
+    text = "\n".join(lines)
+    for c in chunks(text):
         await update.message.reply_text(f"```\n{c}\n```", parse_mode="Markdown")
 
 
@@ -427,6 +430,9 @@ async def monitor_tmux(app: Application):
     pending_base: str | None = None  # content before current burst of changes
     stable_ticks = 0
     MAX_PENDING_TICKS = 15  # force-send after this many ticks even if still changing
+    IDLE_TIMEOUT = 30  # seconds of no change before sending a screen snapshot
+    last_activity = time.monotonic()
+    idle_sent = False  # whether we already sent the idle snapshot
 
     while True:
         await asyncio.sleep(POLL_INTERVAL)
@@ -449,8 +455,19 @@ async def monitor_tmux(app: Application):
                     pending_base = None
                     stable_ticks = 0
                     last_stable = current
+                    last_activity = time.monotonic()
+                    idle_sent = False
+            elif not idle_sent and time.monotonic() - last_activity >= IDLE_TIMEOUT:
+                # No changes for IDLE_TIMEOUT — send screen snapshot
+                lines = clean_text(current).strip().splitlines()[-10:]
+                screen = "\n".join(lines)
+                if screen:
+                    _reset_last_msg()
+                    await _send_diff(app, screen)
+                idle_sent = True
         else:
             # content changed
+            idle_sent = False
             if pending_base is None:
                 pending_base = last_stable
                 stable_ticks = 0
@@ -465,6 +482,7 @@ async def monitor_tmux(app: Application):
                     pending_base = None
                     last_stable = current
                     monitor_tmux._pending_ticks = 0
+                    last_activity = time.monotonic()
 
             last_seen = current
 
