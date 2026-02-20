@@ -1,4 +1,5 @@
 .venv/
 .env
 .chat_id
+.state
 __pycache__/

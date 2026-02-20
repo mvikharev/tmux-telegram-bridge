@@ -18,6 +18,7 @@ Environment variables:
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -36,7 +37,9 @@ from telegram.ext import (
 
 tmux_session = os.environ.get("tmux_session", "13")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "2"))
-CHAT_ID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chat_id")
+_DIR = os.path.dirname(os.path.abspath(__file__))
+CHAT_ID_FILE = os.path.join(_DIR, ".chat_id")
+STATE_FILE = os.path.join(_DIR, ".state")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -268,11 +271,31 @@ _last_msg_id: int | None = None
 _last_msg_text: str = ""
 
 
+def _load_state():
+    global _last_msg_id, _last_msg_text
+    try:
+        with open(STATE_FILE) as f:
+            s = json.load(f)
+        _last_msg_id = s.get("msg_id")
+        _last_msg_text = s.get("msg_text", "")
+    except (FileNotFoundError, ValueError, json.JSONDecodeError):
+        pass
+
+
+def _save_state():
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump({"msg_id": _last_msg_id, "msg_text": _last_msg_text}, f)
+    except Exception:
+        pass
+
+
 def _reset_last_msg():
     """Call when user sends input — next output starts a new message."""
     global _last_msg_id, _last_msg_text
     _last_msg_id = None
     _last_msg_text = ""
+    _save_state()
 
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -509,6 +532,7 @@ async def _send_diff(app: Application, diff: str):
                     parse_mode="Markdown",
                 )
                 _last_msg_text = combined
+                _save_state()
                 return
             except Exception as e:
                 logger.warning("edit failed, sending new: %s", e)
@@ -524,6 +548,7 @@ async def _send_diff(app: Application, diff: str):
             )
             _last_msg_id = msg.message_id
             _last_msg_text = c
+            _save_state()
         except Exception as e:
             logger.error("Telegram send: %s", e)
 
@@ -559,10 +584,13 @@ def main():
 
     global authorized_chat_id
     authorized_chat_id = _load_chat_id()
+    _load_state()
     if authorized_chat_id:
         print(f"  chat ID : {authorized_chat_id} (restored)")
     else:
         print(f"  Send /start to your bot in Telegram to connect.")
+    if _last_msg_id:
+        print(f"  last msg: {_last_msg_id} (restored)")
 
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
 
