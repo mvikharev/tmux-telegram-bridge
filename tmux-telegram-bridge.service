@@ -1,0 +1,14 @@
+[Unit]
+Description=tmux-telegram bridge bot
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/tmux-telegram-bridge
+EnvironmentFile=/root/tmux-telegram-bridge/.env
+ExecStart=/root/tmux-telegram-bridge/.venv/bin/python /root/tmux-telegram-bridge/bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

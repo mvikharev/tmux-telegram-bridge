@@ -208,7 +208,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/n — send `n` + Enter  (reject)\n"
         "/pause — stop forwarding output\n"
         "/resume — resume forwarding output\n"
-        "/list — browse & switch tmux sessions\n\n"
+        "/list — browse & switch tmux sessions\n"
+        "/ls — list sessions (compact)\n\n"
         "Any text message → typed into tmux + Enter",
         parse_mode="Markdown",
     )
@@ -339,6 +340,24 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _session_text(sessions[idx]),
         parse_mode="Markdown",
         reply_markup=_session_keyboard(sessions, idx),
+    )
+
+
+async def cmd_list_short(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    sessions = list_sessions()
+    if not sessions:
+        await update.message.reply_text("No tmux sessions found.")
+        return
+    buttons = []
+    for s in sessions:
+        label = f"● {s} (current)" if s == tmux_session else s
+        buttons.append([InlineKeyboardButton(label, callback_data=f"attach:{s}")])
+    await update.message.reply_text(
+        "**tmux sessions:**",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
     )
 
 
@@ -536,6 +555,7 @@ def main():
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CommandHandler("ls", cmd_list_short))
     app.add_handler(CallbackQueryHandler(cb_session_nav, pattern=r"^(ses|attach):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
