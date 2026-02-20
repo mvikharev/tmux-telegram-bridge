@@ -13,7 +13,7 @@ Usage:
 
 Environment variables:
   TELEGRAM_BOT_TOKEN (required) - get one from @BotFather on Telegram
-  TMUX_SESSION  - tmux session to connect to (default: "13")
+  tmux_session  - tmux session to connect to (default: "13")
   POLL_INTERVAL - seconds between screen checks (default: 2)
 """
 
@@ -23,16 +23,17 @@ import os
 import re
 import subprocess
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
-TMUX_SESSION = os.environ.get("TMUX_SESSION", "13")
+tmux_session = os.environ.get("tmux_session", "13")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "2"))
 CHAT_ID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chat_id")
 
@@ -76,7 +77,7 @@ def capture_pane() -> str | None:
     """Return visible pane content as plain text."""
     try:
         r = subprocess.run(
-            ["tmux", "capture-pane", "-t", TMUX_SESSION, "-p"],
+            ["tmux", "capture-pane", "-t", tmux_session, "-p"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -91,12 +92,12 @@ def capture_pane() -> str | None:
 
 def send_keys(text: str):
     subprocess.run(
-        ["tmux", "send-keys", "-t", TMUX_SESSION, "-l", "--", text],
+        ["tmux", "send-keys", "-t", tmux_session, "-l", "--", text],
         timeout=5,
         check=True,
     )
     subprocess.run(
-        ["tmux", "send-keys", "-t", TMUX_SESSION, "Enter"],
+        ["tmux", "send-keys", "-t", tmux_session, "Enter"],
         timeout=5,
         check=True,
     )
@@ -104,10 +105,24 @@ def send_keys(text: str):
 
 def send_special(key: str):
     subprocess.run(
-        ["tmux", "send-keys", "-t", TMUX_SESSION, key],
+        ["tmux", "send-keys", "-t", tmux_session, key],
         timeout=5,
         check=True,
     )
+
+
+def list_sessions() -> list[str]:
+    """Return list of tmux session names."""
+    try:
+        r = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0:
+            return []
+        return [s.strip() for s in r.stdout.strip().splitlines() if s.strip()]
+    except Exception:
+        return []
 
 
 # ── helpers ───────────────────────────────────────────────────
@@ -180,7 +195,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ok = capture_pane() is not None
     await update.message.reply_text(
-        f"{'Connected' if ok else 'FAILED to connect'} to tmux session `{TMUX_SESSION}`\n"
+        f"{'Connected' if ok else 'FAILED to connect'} to tmux session `{tmux_session}`\n"
         f"Chat ID: `{cid}`\n\n"
         "**Commands:**\n"
         "/screen — current screen content\n"
@@ -192,7 +207,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/y — send `y` + Enter  (approve)\n"
         "/n — send `n` + Enter  (reject)\n"
         "/pause — stop forwarding output\n"
-        "/resume — resume forwarding output\n\n"
+        "/resume — resume forwarding output\n"
+        "/list — browse & switch tmux sessions\n\n"
         "Any text message → typed into tmux + Enter",
         parse_mode="Markdown",
     )
@@ -269,6 +285,102 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     paused = False
     await update.message.reply_text("Output forwarding resumed.")
+
+
+def _session_keyboard(sessions: list[str], current_idx: int) -> InlineKeyboardMarkup:
+    """Build ◀ prev | attach | ▶ next keyboard."""
+    buttons = []
+    if len(sessions) > 1:
+        prev_idx = (current_idx - 1) % len(sessions)
+        next_idx = (current_idx + 1) % len(sessions)
+        buttons.append(InlineKeyboardButton("◀", callback_data=f"ses:{sessions[prev_idx]}"))
+    buttons.append(InlineKeyboardButton(
+        f"▶ attach {sessions[current_idx]}" if sessions[current_idx] != tmux_session
+        else f"● {sessions[current_idx]} (current)",
+        callback_data=f"attach:{sessions[current_idx]}",
+    ))
+    if len(sessions) > 1:
+        buttons.append(InlineKeyboardButton("▶", callback_data=f"ses:{sessions[next_idx]}"))
+    return InlineKeyboardMarkup([buttons])
+
+
+def _session_text(session_name: str) -> str:
+    """Build message text: header + screen preview."""
+    # Temporarily capture from the target session
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-t", session_name, "-p"],
+            capture_output=True, text=True, timeout=5,
+        )
+        screen = strip_ansi(r.stdout).rstrip() if r.returncode == 0 else "(cannot read)"
+    except Exception:
+        screen = "(cannot read)"
+
+    screen = clean_text(screen).strip()
+    header = f"Session: `{session_name}`"
+    if not screen:
+        return header + "\n(empty screen)"
+    # Truncate to fit in one message with markdown overhead
+    max_screen = 4096 - len(header) - 20  # room for header + ```\n wrappers
+    if len(screen) > max_screen:
+        screen = screen[-max_screen:]
+    return f"{header}\n```\n{screen}\n```"
+
+
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not check_auth(update.effective_chat.id):
+        return
+    sessions = list_sessions()
+    if not sessions:
+        await update.message.reply_text("No tmux sessions found.")
+        return
+    idx = sessions.index(tmux_session) if tmux_session in sessions else 0
+    await update.message.reply_text(
+        _session_text(sessions[idx]),
+        parse_mode="Markdown",
+        reply_markup=_session_keyboard(sessions, idx),
+    )
+
+
+async def cb_session_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle ◀/▶ navigation buttons."""
+    query = update.callback_query
+    if not check_auth(query.from_user.id):
+        await query.answer("Unauthorized")
+        return
+
+    data = query.data
+    if data.startswith("ses:"):
+        target = data[4:]
+        sessions = list_sessions()
+        if target not in sessions:
+            await query.answer("Session gone")
+            return
+        idx = sessions.index(target)
+        await query.edit_message_text(
+            _session_text(target),
+            parse_mode="Markdown",
+            reply_markup=_session_keyboard(sessions, idx),
+        )
+        await query.answer()
+
+    elif data.startswith("attach:"):
+        global tmux_session
+        target = data[7:]
+        sessions = list_sessions()
+        if target not in sessions:
+            await query.answer("Session gone")
+            return
+        tmux_session = target
+        _reset_last_msg()
+        idx = sessions.index(target)
+        await query.edit_message_text(
+            _session_text(target),
+            parse_mode="Markdown",
+            reply_markup=_session_keyboard(sessions, idx),
+        )
+        await query.answer(f"Attached to {target}")
+        logger.info("Switched to tmux session: %s", tmux_session)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -405,7 +517,7 @@ def main():
         raise SystemExit(1)
 
     print(f"tmux-telegram bridge")
-    print(f"  session : {TMUX_SESSION}")
+    print(f"  session : {tmux_session}")
     print(f"  poll    : {POLL_INTERVAL}s")
 
     global authorized_chat_id
@@ -423,6 +535,8 @@ def main():
     app.add_handler(CommandHandler(["y", "n"], cmd_yn))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CallbackQueryHandler(cb_session_nav, pattern=r"^(ses|attach):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     app.run_polling(drop_pending_updates=True)
