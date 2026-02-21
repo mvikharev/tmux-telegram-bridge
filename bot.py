@@ -94,6 +94,24 @@ def capture_pane() -> str | None:
         return None
 
 
+def capture_pane_range(start: int, end: int) -> str | None:
+    """Capture a specific line range. Negative numbers = scrollback history."""
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-t", tmux_session, "-p",
+             "-S", str(start), "-E", str(end)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode != 0:
+            return None
+        return strip_ansi(r.stdout)
+    except Exception as e:
+        logger.error("capture-pane range: %s", e)
+        return None
+
+
 def send_keys(text: str):
     subprocess.run(
         ["tmux", "send-keys", "-t", tmux_session, "-l", "--", text],
@@ -219,17 +237,46 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+SCROLL_LINES = 10
+
+
+def _screen_content(page: int) -> str:
+    """Get screen content for a given page. page=0 is live, page>=1 is scrollback."""
+    if page <= 0:
+        content = capture_pane()
+        if not content or not content.strip():
+            return "(empty screen)"
+        lines = clean_text(content).strip().splitlines()[-SCROLL_LINES:]
+        return "\n".join(lines)
+    else:
+        start = -(page * SCROLL_LINES)
+        end = -((page - 1) * SCROLL_LINES + 1)
+        content = capture_pane_range(start, end)
+        if not content or not content.strip():
+            return "(no scrollback at this position)"
+        return clean_text(content).strip()
+
+
+def _screen_keyboard(page: int) -> InlineKeyboardMarkup:
+    """Build scroll ⬆/⬇ keyboard for /screen."""
+    buttons = []
+    buttons.append(InlineKeyboardButton("⬆ Up", callback_data=f"scroll:{page + 1}"))
+    if page > 0:
+        buttons.append(InlineKeyboardButton("⬇ Down", callback_data=f"scroll:{page - 1}"))
+        if page > 1:
+            buttons.append(InlineKeyboardButton("↓ Live", callback_data="scroll:0"))
+    return InlineKeyboardMarkup([buttons])
+
+
 async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not check_auth(update.effective_chat.id):
         return
-    content = capture_pane()
-    if not content or not content.strip():
-        await update.message.reply_text("(empty screen)")
-        return
-    lines = clean_text(content).strip().splitlines()[-10:]
-    text = "\n".join(lines)
-    for c in chunks(text):
-        await update.message.reply_text(f"```\n{c}\n```", parse_mode="Markdown")
+    content = _screen_content(0)
+    await update.message.reply_text(
+        f"```\n{content}\n```",
+        parse_mode="Markdown",
+        reply_markup=_screen_keyboard(0),
+    )
 
 
 async def cmd_special(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -428,6 +475,28 @@ async def cb_session_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info("Switched to tmux session: %s", tmux_session)
 
 
+async def cb_scroll(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle ⬆/⬇ scroll buttons on /screen output."""
+    query = update.callback_query
+    if not check_auth(query.from_user.id):
+        await query.answer("Unauthorized")
+        return
+
+    page = int(query.data.split(":")[1])
+    content = _screen_content(page)
+    label = "Live" if page == 0 else f"↑{page * SCROLL_LINES} lines"
+    text = f"`[{label}]`\n```\n{content}\n```"
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="Markdown",
+            reply_markup=_screen_keyboard(page),
+        )
+    except Exception as e:
+        logger.warning("scroll edit failed: %s", e)
+    await query.answer()
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not check_auth(update.effective_chat.id):
         return
@@ -603,6 +672,7 @@ def main():
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("ls", cmd_list_short))
     app.add_handler(CallbackQueryHandler(cb_session_nav, pattern=r"^(ses|attach):"))
+    app.add_handler(CallbackQueryHandler(cb_scroll, pattern=r"^scroll:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     app.run_polling(drop_pending_updates=True)
