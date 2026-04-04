@@ -322,8 +322,16 @@ async def cmd_yn(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 paused = False
-autoconfirm = False
-_autoconfirm_answered = False  # True after we auto-sent "1" for current prompt
+# Per-session autoconfirm state: session_name -> {enabled, answered, count}
+_autoconfirm: dict[str, dict] = {}
+AUTOCONFIRM_LIMIT = 33
+
+
+def _ac_state(session: str) -> dict:
+    """Get or create autoconfirm state for a session."""
+    if session not in _autoconfirm:
+        _autoconfirm[session] = {"enabled": False, "answered": False, "count": 0}
+    return _autoconfirm[session]
 
 # Track the last bot message so we can edit/extend it
 _last_msg_id: int | None = None
@@ -374,13 +382,14 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_autoconfirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global autoconfirm, _autoconfirm_answered
     if not _is_allowed_user(update):
         return
-    autoconfirm = not autoconfirm
-    _autoconfirm_answered = False
-    state = "ON" if autoconfirm else "OFF"
-    await update.message.reply_text(f"Autoconfirm: {state}")
+    ac = _ac_state(tmux_session)
+    ac["enabled"] = not ac["enabled"]
+    ac["answered"] = False
+    ac["count"] = 0
+    state = "ON" if ac["enabled"] else "OFF"
+    await update.message.reply_text(f"Autoconfirm ({tmux_session}): {state}")
 
 
 def _session_keyboard(sessions: list[str], current_idx: int) -> InlineKeyboardMarkup:
@@ -535,25 +544,41 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── background monitor ───────────────────────────────────────
 
-AUTOCONFIRM_TRIGGER = "Do you want to proceed?"
+AUTOCONFIRM_RE = re.compile(r"Do you want to .*\?")
 
 
-async def _check_autoconfirm(content: str):
-    """If autoconfirm is on and screen has the trigger prompt, send '1' once."""
-    global _autoconfirm_answered
-    if not autoconfirm:
+async def _check_autoconfirm(app: Application, content: str):
+    """If autoconfirm is on for current session and screen matches trigger, send '1' once."""
+    ac = _ac_state(tmux_session)
+    if not ac["enabled"]:
         return
-    if AUTOCONFIRM_TRIGGER in content:
-        if not _autoconfirm_answered:
-            _autoconfirm_answered = True
+    if AUTOCONFIRM_RE.search(content):
+        if not ac["answered"]:
+            ac["count"] += 1
+            if ac["count"] > AUTOCONFIRM_LIMIT:
+                ac["enabled"] = False
+                ac["count"] = 0
+                logger.warning("Autoconfirm [%s]: limit of %d reached, disabled", tmux_session, AUTOCONFIRM_LIMIT)
+                try:
+                    await app.bot.send_message(
+                        chat_id=authorized_chat_id,
+                        text=f"⚠️ Autoconfirm ({tmux_session}) paused after {AUTOCONFIRM_LIMIT} consecutive confirmations.\n"
+                             "Use /autoconfirm to re-enable.",
+                    )
+                except Exception as e:
+                    logger.error("Autoconfirm warning send failed: %s", e)
+                return
+            ac["answered"] = True
             try:
                 send_keys("1")
-                logger.info("Autoconfirm: sent '1' for '%s'", AUTOCONFIRM_TRIGGER)
+                logger.info("Autoconfirm [%s] [%d/%d]: sent '1' for '%s'",
+                            tmux_session, ac["count"], AUTOCONFIRM_LIMIT,
+                            AUTOCONFIRM_RE.search(content).group())
             except Exception as e:
                 logger.error("Autoconfirm send failed: %s", e)
     else:
         # Prompt gone — reset so we can answer next occurrence
-        _autoconfirm_answered = False
+        ac["answered"] = False
 
 
 async def monitor_tmux(app: Application):
@@ -593,7 +618,7 @@ async def monitor_tmux(app: Application):
                     last_activity = time.monotonic()
                     idle_sent = False
                     # autoconfirm check after stabilization
-                    await _check_autoconfirm(current)
+                    await _check_autoconfirm(app, current)
             elif not idle_sent and time.monotonic() - last_activity >= IDLE_TIMEOUT:
                 # No changes for IDLE_TIMEOUT — send screen snapshot
                 lines = clean_text(current).strip().splitlines()[-10:]
