@@ -48,6 +48,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 authorized_chat_id: int | None = None
+ALLOWED_USERNAME = "mvikharev"
 
 
 def _load_chat_id() -> int | None:
@@ -196,6 +197,16 @@ def compute_new_lines(old: str, new: str) -> str:
 
 # ── auth ──────────────────────────────────────────────────────
 
+def _is_allowed_user(update: Update) -> bool:
+    """Check username is allowed and sender is not a bot."""
+    user = update.effective_user
+    if user is None or user.is_bot:
+        return False
+    if user.username != ALLOWED_USERNAME:
+        return False
+    return True
+
+
 def check_auth(chat_id: int) -> bool:
     return authorized_chat_id is None or chat_id == authorized_chat_id
 
@@ -204,16 +215,14 @@ def check_auth(chat_id: int) -> bool:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global authorized_chat_id
+    if not _is_allowed_user(update):
+        return
     cid = update.effective_chat.id
 
-    if authorized_chat_id is None:
+    if authorized_chat_id is None or authorized_chat_id != cid:
         authorized_chat_id = cid
         _save_chat_id(cid)
-        logger.info("Authorized chat ID: %s", cid)
-
-    if not check_auth(cid):
-        await update.message.reply_text("Unauthorized.")
-        return
+        logger.info("Authorized chat ID: %s (user: @%s)", cid, update.effective_user.username)
 
     ok = capture_pane() is not None
     await update.message.reply_text(
@@ -230,6 +239,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/n — send `n` + Enter  (reject)\n"
         "/pause — stop forwarding output\n"
         "/resume — resume forwarding output\n"
+        "/autoconfirm — toggle auto-reply to 'Do you want to proceed?'\n"
         "/list — browse & switch tmux sessions\n"
         "/ls — list sessions (compact)\n\n"
         "Any text message → typed into tmux + Enter",
@@ -269,7 +279,7 @@ def _screen_keyboard(page: int) -> InlineKeyboardMarkup:
 
 
 async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     content = _screen_content(0)
     await update.message.reply_text(
@@ -280,7 +290,7 @@ async def cmd_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_special(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     cmd = update.message.text.lstrip("/").split()[0].lower()
     key_map = {
@@ -301,7 +311,7 @@ async def cmd_special(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_yn(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     letter = update.message.text.lstrip("/")[0]  # 'y' or 'n'
     try:
@@ -312,6 +322,8 @@ async def cmd_yn(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 paused = False
+autoconfirm = False
+_autoconfirm_answered = False  # True after we auto-sent "1" for current prompt
 
 # Track the last bot message so we can edit/extend it
 _last_msg_id: int | None = None
@@ -347,7 +359,7 @@ def _reset_last_msg():
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global paused
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     paused = True
     await update.message.reply_text("Output forwarding paused. /resume to continue.")
@@ -355,10 +367,20 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global paused
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     paused = False
     await update.message.reply_text("Output forwarding resumed.")
+
+
+async def cmd_autoconfirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global autoconfirm, _autoconfirm_answered
+    if not _is_allowed_user(update):
+        return
+    autoconfirm = not autoconfirm
+    _autoconfirm_answered = False
+    state = "ON" if autoconfirm else "OFF"
+    await update.message.reply_text(f"Autoconfirm: {state}")
 
 
 def _session_keyboard(sessions: list[str], current_idx: int) -> InlineKeyboardMarkup:
@@ -402,7 +424,7 @@ def _session_text(session_name: str) -> str:
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     sessions = list_sessions()
     if not sessions:
@@ -417,7 +439,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_list_short(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     sessions = list_sessions()
     if not sessions:
@@ -437,7 +459,7 @@ async def cmd_list_short(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_session_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle ◀/▶ navigation buttons."""
     query = update.callback_query
-    if not check_auth(query.from_user.id):
+    if not _is_allowed_user(update):
         await query.answer("Unauthorized")
         return
 
@@ -478,7 +500,7 @@ async def cb_session_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_scroll(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle ⬆/⬇ scroll buttons on /screen output."""
     query = update.callback_query
-    if not check_auth(query.from_user.id):
+    if not _is_allowed_user(update):
         await query.answer("Unauthorized")
         return
 
@@ -498,7 +520,7 @@ async def cb_scroll(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not check_auth(update.effective_chat.id):
+    if not _is_allowed_user(update):
         return
     text = update.message.text
     if not text:
@@ -512,6 +534,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ── background monitor ───────────────────────────────────────
+
+AUTOCONFIRM_TRIGGER = "Do you want to proceed?"
+
+
+async def _check_autoconfirm(content: str):
+    """If autoconfirm is on and screen has the trigger prompt, send '1' once."""
+    global _autoconfirm_answered
+    if not autoconfirm:
+        return
+    if AUTOCONFIRM_TRIGGER in content:
+        if not _autoconfirm_answered:
+            _autoconfirm_answered = True
+            try:
+                send_keys("1")
+                logger.info("Autoconfirm: sent '1' for '%s'", AUTOCONFIRM_TRIGGER)
+            except Exception as e:
+                logger.error("Autoconfirm send failed: %s", e)
+    else:
+        # Prompt gone — reset so we can answer next occurrence
+        _autoconfirm_answered = False
+
 
 async def monitor_tmux(app: Application):
     """Poll tmux pane; send changes to Telegram after debounce."""
@@ -549,6 +592,8 @@ async def monitor_tmux(app: Application):
                     last_stable = current
                     last_activity = time.monotonic()
                     idle_sent = False
+                    # autoconfirm check after stabilization
+                    await _check_autoconfirm(current)
             elif not idle_sent and time.monotonic() - last_activity >= IDLE_TIMEOUT:
                 # No changes for IDLE_TIMEOUT — send screen snapshot
                 lines = clean_text(current).strip().splitlines()[-10:]
@@ -669,6 +714,7 @@ def main():
     app.add_handler(CommandHandler(["y", "n"], cmd_yn))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("autoconfirm", cmd_autoconfirm))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("ls", cmd_list_short))
     app.add_handler(CallbackQueryHandler(cb_session_nav, pattern=r"^(ses|attach):"))
